@@ -454,8 +454,46 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             cookies = {}
             headers = {}
         ws = Ws()
-        await asyncio.wait_for(bv_server._auth_guard(Req(), ws), 5)
+        # bv_server may already be imported by another test before the environment is set.
+        with mock.patch.object(bv_server, "AUTH_RECHECK", 0.01):
+            await asyncio.wait_for(bv_server._auth_guard(Req(), ws), 5)
         self.assertTrue(ws.closed and ws.code == 4401, "an error while checking the credential must end the stream")
+
+    async def test_history_navigation_uses_selected_tab_and_rechecks_after_query(self):
+        import bv_server
+        hub = bv_server.Hub("x", "http://127.0.0.1:1")
+        class C:
+            view = "single"
+            _main_at = 0
+            _main_generation = 0
+            selected = "T"
+            def main_tid(self):
+                return self.selected
+        c = C()
+        st = bv_server.Stream(hub, "T")
+        st.sid, st.level = "S", "med"
+        hub.streams["T"] = st
+        fired = []
+        async def call(method, sid=None, **params):
+            if method == "Page.navigateToHistoryEntry":
+                fired.append((method, sid, params))
+                return {}
+            return {"currentIndex": 1, "entries": [{"id": 10}, {"id": 11}, {"id": 12}]}
+        async def fire(method, sid=None, **params):
+            fired.append((method, sid, params))
+        hub.call, hub.fire = call, fire
+        try:
+            await hub.handle_input(c, {"t": "back", "tab": "T"})
+            self.assertEqual(fired, [("Page.navigateToHistoryEntry", "S", {"entryId": 10})])
+            fired.clear()
+            async def switched(method, sid=None, **params):
+                c.selected = "other"
+                return await call(method, sid, **params)
+            hub.call = switched
+            await hub.handle_input(c, {"t": "forward", "tab": "T"})
+            self.assertEqual(fired, [])
+        finally:
+            await hub.http.close()
 
     async def test_reload_is_dropped_in_the_quiet_window_like_keys_and_clicks(self):
         import bv_server
@@ -527,6 +565,49 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("b=", href, "the one-time token must leave the address bar")
             finally:
                 await b.close_tab(tid)
+
+    async def test_history_buttons_drive_real_tab_and_capture_viewer(self):
+        import base64
+        (link,) = bv_core.links("t1")
+        async with Cdp(self.inst["cdp"]) as page, Cdp(self.inst2["cdp"]) as dev:
+            first = data_url("<title>First</title><h1>First page</h1>")
+            second = data_url("<title>Second</title><h1>Second page</h1>")
+            tab = await page.new_tab(first)
+            await asyncio.sleep(.5)
+            await page.navigate(tab, second)
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(100):
+                    if await dev.evaluate(vid, "!!document.querySelector('#back:not(:disabled)')"):
+                        break
+                    await asyncio.sleep(.15)
+                self.assertTrue(await dev.evaluate(vid, "!document.querySelector('#back').disabled"))
+                self.assertTrue(await dev.evaluate(vid, "document.querySelector('#forward').disabled"))
+                sid = (await dev.call("Target.attachToTarget", targetId=vid, flatten=True))["sessionId"]
+                image = await dev.call("Page.captureScreenshot", sid, format="png")
+                if os.environ.get("BV_TEST_SCREENSHOT"):
+                    Path(os.environ["BV_TEST_SCREENSHOT"]).write_bytes(base64.b64decode(image["data"]))
+                await dev.call("Target.detachFromTarget", sessionId=sid)
+                await dev.evaluate(vid, "document.querySelector('#back').click()")
+                for _ in range(100):
+                    if await page.evaluate(tab, "document.title") == "First":
+                        break
+                    await asyncio.sleep(.1)
+                self.assertEqual(await page.evaluate(tab, "document.title"), "First")
+                for _ in range(100):
+                    if await dev.evaluate(vid, "!document.querySelector('#forward').disabled"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertTrue(await dev.evaluate(vid, "!document.querySelector('#forward').disabled"))
+                await dev.evaluate(vid, "document.querySelector('#forward').click()")
+                for _ in range(100):
+                    if await page.evaluate(tab, "document.title") == "Second":
+                        break
+                    await asyncio.sleep(.1)
+                self.assertEqual(await page.evaluate(tab, "document.title"), "Second")
+            finally:
+                await dev.close_tab(vid)
+                await page.close_tab(tab)
 
     async def test_paste_button_falls_back_to_a_masked_field_that_reaches_the_page(self):
         import bv_server

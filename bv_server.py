@@ -126,12 +126,14 @@ class Client:
         self.opened = time.time()
         self._main: Optional[str] = None
         self._main_at = 0.0
+        self._main_generation = 0
 
     def note_main(self, involuntary: bool = True) -> None:
         """Track the tab this window shows. A change the user did not ask for (agent opened a tab) opens a quiet period."""
         m = self.main_tid() if self.view == "single" else None
         if m != self._main:
             self._main = m
+            self._main_generation += 1
             if involuntary:
                 self._main_at = time.monotonic()
 
@@ -611,14 +613,14 @@ class Hub:
         self._dispatch(st, cw, ch, jpg)
 
     # -- input (only into a tab this client is actively viewing in single mode)
-    async def handle_input(self, c: Client, m: Dict[str, Any]) -> None:
+    async def handle_input(self, c: Client, m: Dict[str, Any], authorized=None) -> None:
         tid = m.get("tab") if isinstance(m.get("tab"), str) else c.main_tid()
         st = self.streams.get(tid) if tid else None
         if not st or not st.sid or st.mode != "cast" or c.view != "single" or tid != c.main_tid():
             return
         t, sid = m.get("t"), st.sid
         quiet = time.monotonic() - c._main_at < INPUT_QUIET
-        if quiet and (t in ("key", "text", "reload") or (t == "mouse" and m.get("type") in ("mousePressed", "mouseReleased"))):
+        if quiet and (t in ("key", "text", "reload", "back", "forward") or (t == "mouse" and m.get("type") in ("mousePressed", "mouseReleased"))):
             return      # the window just switched tabs by itself: what the user typed was meant for the previous page
         if t == "mouse" and m.get("type") in ("mousePressed", "mouseReleased", "mouseMoved", "mouseWheel"):
             p: Dict[str, Any] = dict(type=m["type"], x=num(m.get("x")), y=num(m.get("y")))
@@ -645,6 +647,25 @@ class Hub:
             await self.fire("Input.dispatchKeyEvent", sid, **p)
         elif t == "text" and isinstance(m.get("text"), str):
             await self.fire("Input.insertText", sid, text=m["text"][:2000])
+        elif t in ("history", "back", "forward"):
+            generation = c._main_generation
+            if m.get("tab") != tid:
+                return
+            try:
+                history = await self.call("Page.getNavigationHistory", sid)
+                if (c._main_generation != generation or c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st
+                        or st.sid != sid or st.mode != "cast" or (authorized and not authorized())):
+                    return
+                index, entries = history["currentIndex"], history["entries"]
+                if t == "history":
+                    await c.send_json({"t": "history", "tab": tid, "back": index > 0,
+                                       "forward": index + 1 < len(entries)})
+                else:
+                    dest = index + (-1 if t == "back" else 1)
+                    if 0 <= dest < len(entries):
+                        await self.call("Page.navigateToHistoryEntry", sid, entryId=entries[dest]["id"])
+            except Exception:
+                return
         elif t == "reload":
             await self.fire("Page.reload", sid)
         elif t == "focus":
@@ -859,6 +880,35 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     app["seen"] = time.time()
     sender = asyncio.create_task(client.sender())
     guard_task = asyncio.create_task(_auth_guard(request, ws))
+    navigation_task = None
+    action_barrier = False
+    navigation_queue = asyncio.Queue(maxsize=32)
+
+    async def navigation():
+        nonlocal action_barrier
+        while not navigation_queue.empty():
+            message, generation = navigation_queue.get_nowait()
+            if generation != client._main_generation or not _authed(request):
+                continue
+            try:
+                await asyncio.wait_for(hub.handle_input(client, message, lambda: _authed(request)), 2.0)
+            except asyncio.TimeoutError:
+                while not navigation_queue.empty():
+                    navigation_queue.get_nowait()
+                await client.send_json({"t": "err", "u": "Navigation timed out; queued actions discarded"})
+                action_barrier = False
+                return
+        action_barrier = False
+
+    def cancel_navigation():
+        nonlocal navigation_task, action_barrier
+        action_barrier = False
+        if navigation_task and not navigation_task.done():
+            navigation_task.cancel()
+        navigation_task = None
+        while not navigation_queue.empty():
+            navigation_queue.get_nowait()
+
     print(f"viewer: window opened on '{name}' ({len(hub.clients)} open)", flush=True)
     try:
         await client.send_json({"t": "hello", "instance": name, "instances": names, "levels": ORDER[1:]})
@@ -879,17 +929,45 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             if t == "ack":
                 client.on_ack(int(num(m.get("f"))) & 0xFFFF)
             elif t == "view":
+                old_view, old_tid = client.view, client.main_tid()
                 client.view = "mosaic" if m.get("mode") == "mosaic" else "single"
                 pin = m.get("tab")
                 client.pin = pin if isinstance(pin, str) and pin in hub.tabs else None
+                if (navigation_task and not navigation_task.done()
+                        and (client.view != old_view or client.main_tid() != old_tid)):
+                    cancel_navigation()
                 q = m.get("q")
                 client.q = q if q in ("low", "med", "high") else "auto"
                 client.note_main(False)
                 hub.replay(client)
                 hub.dirty.set()
-            elif t in ("mouse", "key", "text", "reload", "focus"):
-                await hub.handle_input(client, m)
+            elif t in ("mouse", "key", "text", "reload", "focus", "history", "back", "forward"):
+                try:
+                    if not _authed(request):
+                        await ws.close(code=4401, message=b"signed out")
+                        break
+                    if t in ("history", "back", "forward") or (action_barrier and t != "focus"):
+                        # Serialize actions behind navigation; polls never accumulate.
+                        if t == "history" and navigation_task and not navigation_task.done():
+                            continue
+                        if navigation_queue.full():
+                            await client.send_json({"t": "err", "u": "Action queue full; action not sent"})
+                            continue
+                        navigation_queue.put_nowait((m, client._main_generation))
+                        if t in ("back", "forward"):
+                            action_barrier = True
+                        if not navigation_task or navigation_task.done():
+                            navigation_task = asyncio.create_task(navigation())
+                    else:
+                        await hub.handle_input(client, m, lambda: _authed(request))
+                except Exception:
+                    await ws.close(code=4401, message=b"signed out")
+                    break
     finally:
+        if navigation_task:
+            navigation_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await navigation_task
         hub.clients.discard(client)
         sender.cancel()
         guard_task.cancel()

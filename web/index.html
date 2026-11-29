@@ -72,6 +72,7 @@ svg.chev{position:absolute;right:14px;top:50%;width:14px;height:14px;margin-top:
   white-space:nowrap;user-select:none;-webkit-user-select:none;
   transition:background-color .18s var(--ease),color .18s var(--ease),border-radius .3s var(--spring),transform .12s var(--ease)}
 .btn.ic{width:40px;padding:0}
+.btn:disabled{opacity:.35;cursor:default}
 .btn:active{border-radius:12px;transform:scale(.96)}
 .btn[aria-pressed=true],#kbd.on,.tog:has(input:checked){background:var(--secondary-c);color:var(--on-secondary-c)}
 .tog{padding:0 16px 0 12px}
@@ -168,7 +169,7 @@ body[data-conn=out] #url{white-space:normal;font-size:15px;line-height:1.5;text-
   #grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
   .cell{padding:6px 6px 2px;border-radius:16px}.cell canvas{border-radius:10px}.cell .cap{padding:6px 4px 4px;font-size:13px}
   #ctl{position:fixed;z-index:4;left:50%;bottom:calc(14px + env(safe-area-inset-bottom));transform:translateX(-50%);
-    gap:4px;padding:6px;border-radius:999px;background:var(--pill-bg);box-shadow:var(--shadow);
+    gap:4px;padding:6px;border-radius:999px;background:var(--pill-bg);box-shadow:var(--shadow);max-width:calc(100vw - 16px);overflow-x:auto;
     -webkit-backdrop-filter:blur(16px) saturate(1.4);backdrop-filter:blur(16px) saturate(1.4)}
   #ctl .btn{height:44px;min-width:44px;background:transparent}
   #ctl .btn.ic,#ctl .tog,#ctl #mosaic{width:44px;padding:0}
@@ -184,6 +185,8 @@ body[data-conn=out] #url{white-space:normal;font-size:15px;line-height:1.5;text-
 <svg width="0" height="0" style="position:absolute" aria-hidden="true">
   <!-- Phosphor Icons (regular), MIT: https://phosphoricons.com -->
   <symbol id="i-caret" viewBox="0 0 256 256"><path d="M213.66,101.66l-80,80a8,8,0,0,1-11.32,0l-80-80A8,8,0,0,1,53.66,90.34L128,164.69l74.34-74.35a8,8,0,0,1,11.32,11.32Z"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.42-1.41L7.83 13H20z"/></symbol>
+  <symbol id="i-forward" viewBox="0 0 24 24"><path d="M4 11h12.17l-5.59-5.59L12 4l8 8-8 8-1.42-1.41L16.17 13H4z"/></symbol>
   <symbol id="i-reload" viewBox="0 0 256 256"><path d="M240,56v48a8,8,0,0,1-8,8H184a8,8,0,0,1,0-16H211.4L184.81,71.64l-.25-.24a80,80,0,1,0-1.67,114.78,8,8,0,0,1,11,11.63A95.44,95.44,0,0,1,128,224h-1.32A96,96,0,1,1,195.75,60L224,85.8V56a8,8,0,1,1,16,0Z"/></symbol>
   <symbol id="i-grid" viewBox="0 0 256 256"><path d="M104,40H56A16,16,0,0,0,40,56v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V56A16,16,0,0,0,104,40Zm0,64H56V56h48v48Zm96-64H152a16,16,0,0,0-16,16v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V56A16,16,0,0,0,200,40Zm0,64H152V56h48v48Zm-96,32H56a16,16,0,0,0-16,16v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V152A16,16,0,0,0,104,136Zm0,64H56V152h48v48Zm96-64H152a16,16,0,0,0-16,16v48a16,16,0,0,0,16,16h48a16,16,0,0,0,16-16V152A16,16,0,0,0,200,136Zm0,64H152V152h48v48Z"/></symbol>
   <symbol id="i-window" viewBox="0 0 256 256"><path d="M216,40H40A16,16,0,0,0,24,56V200a16,16,0,0,0,16,16H216a16,16,0,0,0,16-16V56A16,16,0,0,0,216,40Zm0,160H40V56H216V200ZM80,84A12,12,0,1,1,68,72,12,12,0,0,1,80,84Zm40,0a12,12,0,1,1-12-12A12,12,0,0,1,120,84Z"/></symbol>
@@ -213,6 +216,8 @@ body[data-conn=out] #url{white-space:normal;font-size:15px;line-height:1.5;text-
     <span class="btn sel"><svg class="i lead" aria-hidden="true"><use href="#i-gauge"/></svg><select id="q" title="stream quality" aria-label="stream quality">
       <option value="auto">Auto</option><option value="high">High</option><option value="med">Medium</option><option value="low">Low</option>
     </select><svg class="i chev" aria-hidden="true"><use href="#i-caret"/></svg></span>
+    <button id="back" class="btn ic" title="Back" aria-label="Back" disabled><svg class="i" aria-hidden="true"><use href="#i-back"/></svg></button>
+    <button id="forward" class="btn ic" title="Forward" aria-label="Forward" disabled><svg class="i" aria-hidden="true"><use href="#i-forward"/></svg></button>
     <button id="reload" class="btn ic" title="Reload" aria-label="Reload"><svg class="i" aria-hidden="true"><use href="#i-reload"/></svg></button>
   </div>
 </div>
@@ -237,12 +242,16 @@ const conn = s => { document.body.dataset.conn = s; $('st').title = $('st').aria
 const signedOut = () => { conn('out'); $('url').textContent = 'not signed in: this link has expired or was already used. Ask for a new one (hermes browser-viewer link).'; };
 let INST = P.get('i') || '', ws = null, retry = 0, manual = false;
 let tabs = [], active = null, pin = null, mode = 'single', qual = 'auto', autoPin = null, autoTimer = 0;
+let historyTab = null, historyBack = false, historyForward = false;
 let idx2tid = {}, cssW = 1280, cssH = 800;
 const main = $('main'), mx = main.getContext('2d'), grid = $('grid'), cells = {};
 
 const curTid = () => (pin && tabs.some(t => t.id === pin)) ? pin : active;
 const send = o => { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); };
-const sendView = () => send({t: 'view', mode, tab: pin, q: qual});
+const sendView = () => { send({t: 'view', mode, tab: pin, q: qual}); historyTab = null; updateHistory(); };
+function updateHistory() { const valid = ws && ws.readyState === 1 && mode === 'single' && historyTab === curTid(); $('back').disabled = !valid || !historyBack; $('forward').disabled = !valid || !historyForward; }
+function requestHistory() { const tab = curTid(); if (tab && mode === 'single') send({t:'history', tab}); else updateHistory(); }
+setInterval(requestHistory, 1000);
 function touch() {
   if ($('follow').checked && !pin) { const t = curTid(); if (t) { pin = autoPin = t; sendView(); renderTabs(); } }
   clearTimeout(autoTimer);
@@ -258,7 +267,7 @@ function connect() {
   ws.binaryType = 'arraybuffer';
   ws.onopen = () => { $('st').classList.add('on'); conn('on'); retry = 0; sendView(); };
   ws.onclose = () => {
-    $('st').classList.remove('on');
+    $('st').classList.remove('on'); historyTab = null; updateHistory();
     if (manual) { manual = false; connect(); return; }
     if (retry < 20) { retry++; conn('retry'); $('url').textContent = 'reconnecting...'; setTimeout(async () => { if (await authed()) connect(); else signedOut(); }, 1500); }
     else { conn('off'); $('url').textContent = 'disconnected: reload the page'; }
@@ -277,6 +286,8 @@ function onMsg(m) {
     tabs.forEach(t => idx2tid[t.idx] = t.id);
     if (pin && !tabs.some(t => t.id === pin)) { pin = autoPin = null; $('follow').checked = true; sendView(); }
     renderTabs(); renderGrid(); showUrl();
+  } else if (m.t === 'history') {
+    if (m.tab === curTid() && mode === 'single') { historyTab = m.tab; historyBack = m.back; historyForward = m.forward; updateHistory(); }
   } else if (m.t === 'focus') {
     if (!m.editable && kbOn && m.tab === tab()) kbSet(false);
   } else if (m.t === 'err') {
@@ -286,6 +297,7 @@ function onMsg(m) {
 }
 
 function renderTabs() {
+  updateHistory();
   const box = $('tabs'); box.innerHTML = '';
   tabs.forEach(t => {
     const d = document.createElement('div');
@@ -360,6 +372,7 @@ $('inst').onchange = e => { INST = e.target.value; pin = null; tabs = []; manual
 $('follow').onchange = e => { autoPin = null; if (e.target.checked) { pin = null; sendView(); renderAll(); } else { pin = curTid(); sendView(); } };
 $('mosaic').onclick = () => { mode = mode === 'single' ? 'mosaic' : 'single'; sendView(); renderAll(); };
 $('q').onchange = e => { qual = e.target.value; sendView(); };
+['back', 'forward'].forEach(t => { $(t).onclick = () => { const tab = curTid(); if (tab && !$(t).disabled) { send({t, tab}); historyTab = null; updateHistory(); setTimeout(requestHistory, 300); } }; });
 $('reload').onclick = () => send({t: 'reload'});
 
 // ---- input (only on the main canvas, only while a single tab is shown)
