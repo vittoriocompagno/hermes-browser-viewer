@@ -30,7 +30,7 @@ import struct
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from typing import Any, Dict, Optional
 
 import aiohttp
@@ -112,6 +112,7 @@ class Client:
     def __init__(self, ws: web.WebSocketResponse, hub: "Hub"):
         self.ws, self.hub = ws, hub
         self.view, self.pin, self.q = "single", None, "auto"
+        self.new_tab_id: Optional[str] = None
         self.auto_level = "med"
         self.pending: Dict[str, tuple] = {}     # tab id -> (w, h, jpeg): newest frame only
         self.inflight: Dict[int, float] = {}    # frame id -> monotonic send time
@@ -235,6 +236,11 @@ class Hub:
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8))
         self.br: Optional[aiohttp.ClientWebSocketResponse] = None
         self.clients: set = set()
+        self.closing_tabs: set = set()
+        self.close_lock = asyncio.Lock()
+        self.viewer_new_urls: set = set()
+        self.viewer_new_tabs: dict = {}  # target id -> concurrent viewer navigations
+        self.viewer_loads: dict = {}  # temporary CDP session -> load future
         self.tabs: Dict[str, Dict[str, Any]] = {}   # target id -> {url, title, idx}; creation order
         self.order: list = []                        # recency, newest last
         self.active: Optional[str] = None
@@ -313,6 +319,30 @@ class Hub:
         if self.br is not None and not self.br.closed:
             await self.br.send_json(msg)
 
+    async def navigate_viewer_tab(self, tid: str, url: str) -> None:
+        session = (await self.call("Target.attachToTarget", targetId=tid, flatten=True))["sessionId"]
+        loaded = asyncio.get_running_loop().create_future()
+        self.viewer_loads[session] = loaded
+        self.viewer_new_tabs[tid] = self.viewer_new_tabs.get(tid, 0) + 1
+        try:
+            await self.call("Page.enable", session)
+            result = await self.call("Page.navigate", session, url=url)
+            if result.get("errorText"):
+                raise ValueError("navigation failed")
+            try:
+                await asyncio.wait_for(loaded, 10)
+            except asyncio.TimeoutError:
+                pass
+        finally:
+            self.viewer_loads.pop(session, None)
+            count = self.viewer_new_tabs.get(tid, 0)
+            if count > 1:
+                self.viewer_new_tabs[tid] = count - 1
+            else:
+                self.viewer_new_tabs.pop(tid, None)
+            with contextlib.suppress(Exception):
+                await self.call("Target.detachFromTarget", sessionId=session)
+
     # -- tabs
     def _add_tab(self, tid: str, url: str, title: str) -> None:
         if tid not in self.tabs:
@@ -345,9 +375,29 @@ class Hub:
             self.dirty.set()
             self.tabs_dirty.set()
 
-    def tabs_msg(self) -> Dict[str, Any]:
+    async def close_viewer_tab(self, client, tid) -> bool:
+        # Serialize requests so simultaneous viewers cannot close the last page.
+        async with self.close_lock:
+            if (not isinstance(tid, str) or tid not in self.tabs or tid in self.closing_tabs
+                    or len(set(self.tabs) - self.closing_tabs) <= 1):
+                return False
+            self.closing_tabs.add(tid)
+            self.tabs_dirty.set()
+            try:
+                result = await self.call("Target.closeTarget", targetId=tid)
+                if not result.get("success"):
+                    self.closing_tabs.discard(tid)
+                    self.tabs_dirty.set()
+                    return False
+                return True
+            except Exception:
+                self.closing_tabs.discard(tid)
+                self.tabs_dirty.set()
+                return False
+
+    def tabs_msg(self, client=None) -> Dict[str, Any]:
         return {"t": "tabs", "active": self.active,
-                "tabs": [{"id": t, "idx": v["idx"], "url": v["url"][:300], "title": v["title"][:120]} for t, v in self.tabs.items()]}
+                "tabs": [{"id": t, "idx": v["idx"], "url": v["url"], "title": v["title"][:120], "closable": t not in self.closing_tabs and len(set(self.tabs) - self.closing_tabs) > 1} for t, v in self.tabs.items()]}
 
     # -- background tasks
     async def _pump(self) -> None:
@@ -371,7 +421,11 @@ class Hub:
             asyncio.create_task(self.close())
 
     async def _event(self, ev: Optional[str], p: Dict[str, Any], sid: Optional[str]) -> None:
-        if ev == "Page.screencastFrame":
+        if ev == "Page.loadEventFired" and sid in self.viewer_loads:
+            loaded = self.viewer_loads[sid]
+            if not loaded.done():
+                loaded.set_result(None)
+        elif ev == "Page.screencastFrame":
             st = self.sid_map.get(sid or "")
             if st:
                 self._on_cast_frame(st, p)
@@ -380,7 +434,10 @@ class Hub:
             if is_page(info) and info["targetId"] not in self.tabs:
                 self._add_tab(info["targetId"], info.get("url", ""), info.get("title", ""))
                 self._activated = None
-                self._set_active(info["targetId"])
+                if info.get("url") in self.viewer_new_urls:
+                    self.order.remove(info["targetId"])
+                else:
+                    self._set_active(info["targetId"])
                 self.tabs_dirty.set()
                 self.dirty.set()
         elif ev == "Target.targetInfoChanged":
@@ -397,9 +454,12 @@ class Hub:
                 v["url"], v["title"] = url, title
                 self.tabs_dirty.set()
             if url_changed:
-                self._set_active(tid)
+                if tid not in self.viewer_new_tabs:
+                    self._set_active(tid)
         elif ev == "Target.targetDestroyed":
             tid = p["targetId"]
+            self.viewer_new_tabs.pop(tid, None)
+            self.closing_tabs.discard(tid)
             if tid in self.tabs:
                 self.tabs.pop(tid)
                 if tid in self.order:
@@ -407,7 +467,7 @@ class Hub:
                 if tid in self.streams:
                     await self._stop_stream(tid, detach=False)
                 if tid == self.active:
-                    self.active = self.order[-1] if self.order else None
+                    self.active = self.order[-1] if self.order else next(reversed(self.tabs), None)
                     for c in self.clients:
                         c.note_main()
                 self.tabs_dirty.set()
@@ -427,10 +487,9 @@ class Hub:
             await self.tabs_dirty.wait()
             await asyncio.sleep(0.15)
             self.tabs_dirty.clear()
-            msg = self.tabs_msg()
             for c in list(self.clients):
                 with contextlib.suppress(Exception):
-                    await c.send_json(msg)
+                    await c.send_json(self.tabs_msg(c))
 
     async def _reconciler(self) -> None:
         while True:
@@ -862,7 +921,7 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     print(f"viewer: window opened on '{name}' ({len(hub.clients)} open)", flush=True)
     try:
         await client.send_json({"t": "hello", "instance": name, "instances": names, "levels": ORDER[1:]})
-        await client.send_json(hub.tabs_msg())
+        await client.send_json(hub.tabs_msg(client))
         hub.replay(client)
         hub.dirty.set()
         async for msg in ws:
@@ -887,6 +946,47 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 client.note_main(False)
                 hub.replay(client)
                 hub.dirty.set()
+            elif t == "new_tab":
+                try:
+                    marker = "about:blank#bv-" + secrets.token_hex(16)
+                    hub.viewer_new_urls.add(marker)
+                    try:
+                        result = await hub.call("Target.createTarget", url=marker, background=True)
+                    finally:
+                        hub.viewer_new_urls.discard(marker)
+                    tid = result["targetId"]
+                    client.new_tab_id = tid
+                    hub._add_tab(tid, marker, "")
+                    if tid in hub.order:
+                        hub.order.remove(tid)
+                    client.view, client.pin = "single", tid
+                    client.note_main(False)
+                    hub.tabs_dirty.set()
+                    hub.dirty.set()
+                    await client.send_json(hub.tabs_msg(client))
+                    await client.send_json({"t": "new_tab", "tab": tid})
+                except Exception:
+                    await client.send_json({"t": "action_error", "u": "Could not open a new tab"})
+            elif t == "close_tab":
+                if not await hub.close_viewer_tab(client, m.get("tab")):
+                    await client.send_json({"t": "action_error", "u": "Cannot close this tab (it may already be closed, or it is the last tab)"})
+            elif t == "navigate":
+                tid, url = m.get("tab"), m.get("url")
+                if client.view != "single" or not isinstance(tid, str) or tid != client.main_tid() or tid not in hub.tabs:
+                    await client.send_json({"t": "action_error", "u": "Select a tab before navigating"})
+                    continue
+                try:
+                    if not isinstance(url, str) or len(url) > 2048 or "\\" in url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+                        raise ValueError("invalid URL")
+                    parsed = urlsplit(url)
+                    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None or parsed.password is not None:
+                        raise ValueError("invalid URL")
+                    _ = parsed.port
+                    await hub.navigate_viewer_tab(tid, url)
+                    client.new_tab_id = None
+                    await client.send_json({"t": "navigated", "tab": tid})
+                except Exception:
+                    await client.send_json({"t": "action_error", "u": "Could not navigate; check the URL and try again"})
             elif t in ("mouse", "key", "text", "reload", "focus"):
                 await hub.handle_input(client, m)
     finally:
