@@ -96,7 +96,8 @@ The agent asks for a link, you open it, you log in, and the agent keeps working 
 - Several windows and several browsers at once, each browser with its own persistent profile, for example one per account.
 - A follow mode: the page follows the tab the agent works on and pins to the tab you are using while you type.
 - Stream quality that adapts to each client's round-trip time, or a level you fix yourself.
-- Mouse, keyboard (AltGr included), drag and paste, plus touch: a tap clicks, one finger scrolls, two fingers pinch-zoom the picture, a keyboard button opens the phone keyboard (it closes again after a tap that does not land on a text field) and a paste button sends the clipboard, or opens a masked field where the phone's own paste menu works.
+- Mouse, keyboard (AltGr included), drag, copy selected page text, and paste, plus touch: a tap clicks, one finger scrolls, two fingers pinch-zoom the picture, a keyboard button opens the phone keyboard (it closes again after a tap that does not land on a text field) and a paste button sends the clipboard, or opens a masked field where the phone's own paste menu works.
+- The viewer's link context menu resolves links in the top-level document and open shadow roots only; links inside iframes are not resolved. Resolution times out after one second, so an unresponsive page may show only Reload.
 - Single-use login links and an `HttpOnly` session cookie. No keystroke, pasted text or secret is written to any log.
 
 ## At a glance

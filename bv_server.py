@@ -647,6 +647,64 @@ class Hub:
             await self.fire("Input.insertText", sid, text=m["text"][:2000])
         elif t == "reload":
             await self.fire("Page.reload", sid)
+        elif t == "copy" and not quiet:
+            try:
+                result = await self.call("Runtime.evaluate", sid,
+                                         expression="""(() => { const e=document.activeElement;
+                                           if (e && (e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement)
+                                               && e.selectionStart !== e.selectionEnd)
+                                             return e.value.slice(e.selectionStart, e.selectionEnd).slice(0, 20000);
+                                           return String(window.getSelection() || '').slice(0, 20000); })()""", returnByValue=True,
+                                         timeout=500)
+                text = result.get("result", {}).get("value", "")
+                if not isinstance(text, str):
+                    text = ""
+            except Exception:
+                text = ""
+            if c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st or st.sid != sid:
+                return
+            await c.send_json({"t": "copy", "tab": tid, "request": m.get("request"), "text": text[:20000]})
+        elif t in ("context", "context_open") and not quiet:
+            # Never accept a URL from the viewer: resolve at the clicked page coordinate.
+            x, y = num(m.get("x")), num(m.get("y"))
+            expression = """(() => {
+              let e = document.elementFromPoint(%s, %s);
+              while (e && e.shadowRoot) { const inner = e.shadowRoot.elementFromPoint(%s, %s); if (!inner || inner === e) break; e = inner; }
+              while (e) {
+                const a = e.closest('a[href], area[href]');
+                if (a) return a.href;
+                const root = e.getRootNode();
+                e = root && root.host;
+              }
+              return '';
+            })()""" % (x, y, x, y)
+            try:
+                async def resolve():
+                    tree = await self.call("Page.getFrameTree", sid)
+                    frame = tree["frameTree"]["frame"]["id"]
+                    world = await self.call("Page.createIsolatedWorld", sid, frameId=frame,
+                                            worldName="browser-viewer-context")
+                    return await self.call("Runtime.evaluate", sid, expression=expression,
+                                           contextId=world["executionContextId"], returnByValue=True,
+                                           timeout=500)
+                result = await asyncio.wait_for(resolve(), timeout=1.0)
+                url = result.get("result", {}).get("value", "")
+                from urllib.parse import urlsplit
+                parts = urlsplit(url) if isinstance(url, str) and len(url) <= 8192 else None
+                if not parts or parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+                    url = ""
+            except Exception:
+                url = ""
+            # The target can change while CDP is resolving the element.
+            if c.view != "single" or c.main_tid() != tid or self.streams.get(tid) is not st or st.sid != sid:
+                return
+            if t == "context":
+                await c.send_json({"t": "context", "tab": tid, "request": m.get("request"), "url": url})
+            elif url and url == m.get("url"):
+                try:
+                    await asyncio.wait_for(self.call("Target.createTarget", url=url, background=True), timeout=1.0)
+                except Exception:
+                    pass  # A sent CDP command cannot be undone if its reply is late.
         elif t == "focus":
             asyncio.create_task(self._report_focus(c, tid, sid))
 
@@ -859,6 +917,14 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
     app["seen"] = time.time()
     sender = asyncio.create_task(client.sender())
     guard_task = asyncio.create_task(_auth_guard(request, ws))
+    context_task = None
+
+    async def run_context(m):
+        try:
+            await hub.handle_input(client, m)
+        except Exception:
+            pass  # CDP may disconnect while the viewer remains open
+
     print(f"viewer: window opened on '{name}' ({len(hub.clients)} open)", flush=True)
     try:
         await client.send_json({"t": "hello", "instance": name, "instances": names, "levels": ORDER[1:]})
@@ -879,6 +945,8 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
             if t == "ack":
                 client.on_ack(int(num(m.get("f"))) & 0xFFFF)
             elif t == "view":
+                if context_task and not context_task.done():
+                    context_task.cancel()
                 client.view = "mosaic" if m.get("mode") == "mosaic" else "single"
                 pin = m.get("tab")
                 client.pin = pin if isinstance(pin, str) and pin in hub.tabs else None
@@ -887,9 +955,17 @@ async def ws_handler(request: web.Request) -> web.StreamResponse:
                 client.note_main(False)
                 hub.replay(client)
                 hub.dirty.set()
-            elif t in ("mouse", "key", "text", "reload", "focus"):
+            elif t in ("context", "context_open"):
+                if context_task and not context_task.done():
+                    context_task.cancel()
+                context_task = asyncio.create_task(run_context(m))
+            elif t in ("mouse", "key", "text", "reload", "focus", "copy"):
                 await hub.handle_input(client, m)
     finally:
+        if context_task:
+            context_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await context_task
         hub.clients.discard(client)
         sender.cancel()
         guard_task.cancel()

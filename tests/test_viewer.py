@@ -71,6 +71,57 @@ NOISE = data_url("<body style='margin:0'><canvas id=c width=1100 height=700></ca
                  "x.fillRect(Math.random()*1100,Math.random()*700,30,30)}requestAnimationFrame(f)})()</script>")
 
 
+class ContextTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    async def test_context_resolution_times_out_and_fails_closed(self):
+        import bv_server
+        from types import SimpleNamespace
+        hub = object.__new__(bv_server.Hub)
+        st = SimpleNamespace(sid='sid', mode='cast')
+        hub.streams = {'tab': st}
+        async def stalled(*args, **kwargs):
+            await asyncio.sleep(10)
+        hub.call = stalled
+        client = SimpleNamespace(view='single', main_tid=lambda: 'tab', _main_at=0,
+                                 send_json=mock.AsyncMock())
+        started = time.monotonic()
+        await hub.handle_input(client, {'t': 'context', 'tab': 'tab', 'x': 1, 'y': 1, 'request': 42})
+        self.assertLess(time.monotonic() - started, 1.5)
+        client.send_json.assert_awaited_once_with({'t': 'context', 'tab': 'tab', 'request': 42, 'url': ''})
+
+    async def test_copy_returns_selected_text_to_the_viewer(self):
+        import bv_server
+        from types import SimpleNamespace
+        hub = object.__new__(bv_server.Hub)
+        st = SimpleNamespace(sid='sid', mode='cast')
+        hub.streams = {'tab': st}
+        hub.call = mock.AsyncMock(return_value={'result': {'value': 'Copied text'}})
+        client = SimpleNamespace(view='single', main_tid=lambda: 'tab', _main_at=0,
+                                 send_json=mock.AsyncMock())
+
+        await hub.handle_input(client, {'t': 'copy', 'tab': 'tab', 'request': 7})
+
+        client.send_json.assert_awaited_once_with(
+            {'t': 'copy', 'tab': 'tab', 'request': 7, 'text': 'Copied text'})
+
+    async def test_copy_limits_text_in_page_before_returning_over_cdp(self):
+        import bv_server
+        from types import SimpleNamespace
+        hub = object.__new__(bv_server.Hub)
+        st = SimpleNamespace(sid='sid', mode='cast')
+        hub.streams = {'tab': st}
+        hub.call = mock.AsyncMock(return_value={'result': {'value': 'x' * 25000}})
+        client = SimpleNamespace(view='single', main_tid=lambda: 'tab', _main_at=0,
+                                 send_json=mock.AsyncMock())
+
+        await hub.handle_input(client, {'t': 'copy', 'tab': 'tab', 'request': 8})
+
+        expression = hub.call.await_args.kwargs['expression']
+        self.assertIn('.slice(0, 20000)', expression)
+        message = client.send_json.await_args.args[0]
+        self.assertEqual(len(message['text']), 20000)
+        self.assertIn("return String(window.getSelection() || '').slice(0, 20000)", expression)
+
+
 class Cdp:
     """Minimal browser-level CDP client used by the tests to drive the page like an agent would."""
 
@@ -121,10 +172,11 @@ class Cdp:
         await self.call("Page.navigate", sid, url=url)
         await self.call("Target.detachFromTarget", sessionId=sid)
 
-    async def evaluate(self, tid, expr):
+    async def evaluate(self, tid, expr, await_promise=False, user_gesture=False):
         sid = (await self.call("Target.attachToTarget", targetId=tid, flatten=True))["sessionId"]
         try:
-            r = await self.call("Runtime.evaluate", sid, expression=expr, returnByValue=True)
+            r = await self.call("Runtime.evaluate", sid, expression=expr, returnByValue=True,
+                                awaitPromise=await_promise, userGesture=user_gesture)
             return r["result"].get("value")
         finally:
             await self.call("Target.detachFromTarget", sessionId=sid)
@@ -454,7 +506,9 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
             cookies = {}
             headers = {}
         ws = Ws()
-        await asyncio.wait_for(bv_server._auth_guard(Req(), ws), 5)
+        # bv_server may already be imported by another test before the environment is set.
+        with mock.patch.object(bv_server, "AUTH_RECHECK", 0.01):
+            await asyncio.wait_for(bv_server._auth_guard(Req(), ws), 5)
         self.assertTrue(ws.closed and ws.code == 4401, "an error while checking the credential must end the stream")
 
     async def test_reload_is_dropped_in_the_quiet_window_like_keys_and_clicks(self):
@@ -527,6 +581,63 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("b=", href, "the one-time token must leave the address bar")
             finally:
                 await b.close_tab(tid)
+
+    async def test_copy_and_paste_buttons_transfer_text_to_and_from_the_page(self):
+        import bv_server
+        (link,) = bv_core.links("t1")
+        async with Cdp(self.inst["cdp"]) as page, Cdp(self.inst2["cdp"]) as dev:
+            target = await page.new_tab(data_url("<p id=copytext>Selected page text</p><input id=dest>"))
+            vid = await dev.new_tab(link)
+            try:
+                await dev.call('Browser.grantPermissions', permissions=['clipboardReadWrite', 'clipboardSanitizedWrite'], origin=BASE)
+                connected = lambda: dev.evaluate(vid, "document.getElementById('st').classList.contains('on')")
+                for _ in range(80):
+                    if await connected():
+                        break
+                    await asyncio.sleep(.15)
+                self.assertTrue(await connected(), "the stream never connected")
+                await dev.evaluate(vid, f"pin={json.dumps(target)}; sendView(); renderTabs()")
+                await asyncio.sleep(bv_server.INPUT_QUIET + .4)
+                await page.evaluate(target, """(() => {
+                  const r=document.createRange(); r.selectNodeContents(document.getElementById('copytext'));
+                  const s=getSelection(); s.removeAllRanges(); s.addRange(r);
+                })()""")
+                await dev.evaluate(vid, "navigator.clipboard.writeText('Paste payload')")
+                self.assertTrue(await dev.evaluate(vid, "!!document.getElementById('copy') && !document.getElementById('copy').hidden"))
+                self.assertFalse(await dev.evaluate(vid, "document.getElementById('paste').hidden"))
+                if os.environ.get('BV_COPY_PASTE_SCREENSHOT'):
+                    import base64
+                    sid = (await dev.call('Target.attachToTarget', targetId=vid, flatten=True))['sessionId']
+                    try:
+                        shot = await dev.call('Page.captureScreenshot', sid, format='png')
+                        screenshot = Path(os.environ['BV_COPY_PASTE_SCREENSHOT'])
+                        screenshot.parent.mkdir(parents=True, exist_ok=True)
+                        screenshot.write_bytes(base64.b64decode(shot['data']))
+                    finally:
+                        await dev.call('Target.detachFromTarget', sessionId=sid)
+                await dev.evaluate(vid, "document.getElementById('copy').click()", user_gesture=True)
+                for _ in range(30):
+                    if await dev.evaluate(vid, "navigator.clipboard.readText()", await_promise=True) == "Selected page text":
+                        break
+                    await asyncio.sleep(.1)
+                self.assertEqual(await dev.evaluate(vid, "navigator.clipboard.readText()", await_promise=True), "Selected page text")
+                await page.evaluate(target, "document.getElementById('dest').focus()")
+                await dev.evaluate(vid, "document.getElementById('paste').click()", user_gesture=True)
+                for _ in range(30):
+                    if await page.evaluate(target, "document.getElementById('dest').value === 'Selected page text'"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertEqual(await page.evaluate(target, "document.getElementById('dest').value"), "Selected page text", await dev.evaluate(vid, "JSON.stringify({clipboard: navigator.clipboard.readText(),pasteOpen:!document.getElementById('pastebox').hidden,title:document.getElementById('paste').title})", await_promise=True))
+                await dev.evaluate(vid, """Object.defineProperty(navigator.clipboard, 'writeText', {
+                  configurable:true, value:async () => { throw new Error('denied'); }
+                }); document.execCommand = () => false""")
+                failed = await dev.evaluate(vid, "navigator.clipboard.writeText('x').then(()=>false,()=>true)", await_promise=True)
+                self.assertTrue(failed, "test must force the native clipboard API to reject")
+                await dev.evaluate(vid, "onMsg({t:'copy',request:copySeq,tab:tab(),text:'Fallback test'})", await_promise=True)
+                self.assertEqual(await dev.evaluate(vid, "document.getElementById('copy').title"), "Copy unavailable")
+            finally:
+                await dev.close_tab(vid)
+                await page.close_tab(target)
 
     async def test_paste_button_falls_back_to_a_masked_field_that_reaches_the_page(self):
         import bv_server
@@ -754,6 +865,171 @@ class ViewerTests(unittest.IsolatedAsyncioTestCase):
                     await v.send(t="key", tab=tid, type="keyDown", key="Backspace", code="Backspace", vk=8)
                     await asyncio.sleep(0.3)
                     self.assertEqual(await b.evaluate(tid, "document.getElementById('f').value"), "")
+            finally:
+                await b.close_tab(tid)
+
+    async def test_context_menu_in_real_viewer(self):
+        import bv_server
+        (link,) = bv_core.links("t1")
+        async with Cdp(self.inst["cdp"]) as page, Cdp(self.inst2["cdp"]) as dev:
+            tid = await page.new_tab(data_url("<body style='margin:0'><a href='https://example.com/path'>Link</a><script>document.elementFromPoint=()=>null</script></body>"))
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(80):
+                    if await dev.evaluate(vid, "document.getElementById('st').classList.contains('on') && document.getElementById('main').width > 0"):
+                        break
+                    await asyncio.sleep(.15)
+                # Pin the fixture explicitly: another active target can otherwise receive the hit test.
+                await dev.evaluate(vid, f"pin={json.dumps(tid)}; sendView(); renderTabs()")
+                await asyncio.sleep(bv_server.INPUT_QUIET + .5)
+                point = await dev.evaluate(vid, """(() => { const r=document.getElementById('main').getBoundingClientRect();
+                  return {x:r.left+10*r.width/1024,y:r.top+10*r.height/700}; })()""")
+                sid = (await dev.call('Target.attachToTarget', targetId=vid, flatten=True))['sessionId']
+                try:
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mousePressed', button='right', buttons=2, clickCount=1, **point)
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mouseReleased', button='right', buttons=0, clickCount=1, **point)
+                finally:
+                    await dev.call('Target.detachFromTarget', sessionId=sid)
+                for _ in range(50):
+                    if await dev.evaluate(vid, "!!document.querySelector('[role=menuitem][data-link]:not([hidden])')"):
+                        break
+                    await asyncio.sleep(.1)
+                self.assertTrue(await dev.evaluate(vid, "!!document.querySelector('[role=menuitem][data-link]:not([hidden])')"), await dev.evaluate(vid, "JSON.stringify({state:contextState,hidden:contextMenu.hidden,point:" + json.dumps(point) + ",hit:document.elementFromPoint(" + str(point['x']) + "," + str(point['y']) + ")?.outerHTML.slice(0,150),tab:tab(),cur:curTid()})"))
+                items = await dev.evaluate(vid, "[...document.querySelectorAll('[role=menuitem]')].filter(e=>e.getClientRects().length).map(e=>e.textContent)")
+                self.assertEqual(items, ['Open link in new tab', 'Copy link address', 'Reload'])
+                sid = (await dev.call('Target.attachToTarget', targetId=vid, flatten=True))['sessionId']
+                try:
+                    if os.environ.get('BV_CONTEXT_SCREENSHOT'):
+                        import base64
+                        shot = await dev.call('Page.captureScreenshot', sid, format='png')
+                        Path(os.environ['BV_CONTEXT_SCREENSHOT']).write_bytes(base64.b64decode(shot['data']))
+                    pos = await dev.evaluate(vid, "(() => {const r=document.querySelector('[role=menuitem][data-link]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()")
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mousePressed', button='left', buttons=1, clickCount=1, **pos)
+                    await dev.call('Input.dispatchMouseEvent', sid, type='mouseReleased', button='left', buttons=0, clickCount=1, **pos)
+                finally:
+                    await dev.call('Target.detachFromTarget', sessionId=sid)
+                found = False
+                for _ in range(50):
+                    targets = await page.call("Target.getTargets")
+                    if any(t.get('url', '').startswith('https://example.com/path') for t in targets['targetInfos']):
+                        found = True
+                        break
+                    await asyncio.sleep(.1)
+                self.assertTrue(found)
+            finally:
+                targets = await page.call("Target.getTargets")
+                for target in targets['targetInfos']:
+                    if target.get('url', '').startswith('https://example.com/path'):
+                        await page.close_tab(target['targetId'])
+                await dev.close_tab(vid)
+                await page.close_tab(tid)
+
+    async def test_context_menu_dismissal_position_and_clipboard_race(self):
+        import bv_server
+        (link,) = bv_core.links('t1')
+        async with Cdp(self.inst['cdp']) as page, Cdp(self.inst2['cdp']) as dev:
+            tid = await page.new_tab(data_url("<script>window.keys=[];onkeydown=e=>keys.push('down:'+e.key);onkeyup=e=>keys.push('up:'+e.key)</script>"))
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(80):
+                    if await dev.evaluate(vid, "document.getElementById('st').classList.contains('on') && document.getElementById('main').width > 0"):
+                        break
+                    await asyncio.sleep(.15)
+                await dev.evaluate(vid, f"pin={json.dumps(tid)}; sendView(); renderTabs()")
+                await asyncio.sleep(bv_server.INPUT_QUIET + .5)
+                await dev.evaluate(vid, """(() => { const c=document.getElementById('main'), r=c.getBoundingClientRect();
+                  c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:r.right-1,clientY:r.bottom-1}));
+                  onMsg({t:'context',request:contextState.request,tab:tab(),url:'https://example.com/'});
+                })()""")
+                self.assertTrue(await dev.evaluate(vid, "(() => {let r=contextMenu.getBoundingClientRect();return r.bottom<=innerHeight && r.right<=innerWidth})()"))
+                await dev.evaluate(vid, "document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));document.dispatchEvent(new KeyboardEvent('keyup',{key:'Escape',bubbles:true}))")
+                await asyncio.sleep(.2)
+                self.assertEqual(await page.evaluate(tid, 'window.keys'), [])
+                self.assertTrue(await dev.evaluate(vid, 'contextMenu.hidden'))
+                await dev.evaluate(vid, """(() => {let c=document.getElementById('main'),r=c.getBoundingClientRect();
+                  window.openMenu=()=>c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,clientX:r.left+10,clientY:r.top+10}));
+                  Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:()=>new Promise(resolve=>window.finishCopy=resolve)}});
+                  openMenu(); onMsg({t:'context',request:contextState.request,tab:tab(),url:'https://example.com/'});
+                  contextMenu.children[1].click(); openMenu(); finishCopy(); })()""")
+                await asyncio.sleep(.2)
+                self.assertFalse(await dev.evaluate(vid, 'contextMenu.hidden'))
+            finally:
+                await dev.close_tab(vid)
+                await page.close_tab(tid)
+
+    async def test_context_menu_reload_reaches_page(self):
+        import bv_server
+        (link,) = bv_core.links('t1')
+        async with Cdp(self.inst['cdp']) as page, Cdp(self.inst2['cdp']) as dev:
+            tid = await page.new_tab(data_url("<script>window.name=String(Number(window.name||0)+1)</script>"))
+            vid = await dev.new_tab(link)
+            try:
+                for _ in range(80):
+                    if await dev.evaluate(vid, "document.getElementById('st').classList.contains('on') && document.getElementById('main').width > 0"):
+                        break
+                    await asyncio.sleep(.15)
+                await dev.evaluate(vid, f"pin={json.dumps(tid)}; sendView(); renderTabs()")
+                await asyncio.sleep(bv_server.INPUT_QUIET + .8)
+                self.assertEqual(await dev.evaluate(vid, 'curTid()'), tid)
+                before = await page.evaluate(tid, 'window.name')
+                await dev.evaluate(vid, """(() => { const c=document.getElementById('main'), r=c.getBoundingClientRect();
+                  c.dispatchEvent(new MouseEvent('contextmenu',{bubbles:true,button:2,clientX:r.left+r.width/2,clientY:r.top+r.height/2})); })()""")
+                await dev.evaluate(vid, "[...document.querySelectorAll('[role=menuitem]')].find(b=>b.textContent==='Reload').click()")
+                for _ in range(50):
+                    if await page.evaluate(tid, 'window.name') != before:
+                        break
+                    await asyncio.sleep(.1)
+                self.assertNotEqual(await page.evaluate(tid, 'window.name'), before)
+            finally:
+                await dev.close_tab(vid)
+                await page.close_tab(tid)
+
+    async def test_context_open_rejects_forged_changed_and_unsafe_links(self):
+        import bv_server
+        async with Cdp(self.inst["cdp"]) as b:
+            tid = await b.new_tab(data_url("<body style='margin:0'><a id=a href='https://example.com/one'>Link</a></body>"))
+            try:
+                async with Viewer("t1") as v:
+                    self.assertTrue(await until(lambda: v.active == tid and v.count(v.idx_of(tid)) > 0, 8))
+                    await asyncio.sleep(bv_server.INPUT_QUIET + 0.2)
+                    before = {t['targetId'] for t in (await b.call('Target.getTargets'))['targetInfos']}
+                    await v.send(t='context_open', tab=tid, x=10, y=10, url='https://example.com/forged')
+                    await b.evaluate(tid, "document.querySelector('#a').href='javascript:alert(1)'")
+                    await v.send(t='context_open', tab=tid, x=10, y=10, url='javascript:alert(1)')
+                    await asyncio.sleep(0.5)
+                    after = {t['targetId'] for t in (await b.call('Target.getTargets'))['targetInfos']}
+                    self.assertEqual(before, after)
+            finally:
+                await b.close_tab(tid)
+
+    async def test_context_link_lookup_through_shadow_host_inside_anchor(self):
+        import bv_server
+        html = "<body style='margin:0'><a href='https://example.com/path'><span id=h></span></a><script>h.attachShadow({mode:'open'}).innerHTML='<span>Link</span>'</script></body>"
+        async with Cdp(self.inst['cdp']) as b:
+            tid = await b.new_tab(data_url(html))
+            try:
+                async with Viewer('t1') as v:
+                    self.assertTrue(await until(lambda: v.active == tid and v.count(v.idx_of(tid)) > 0, 8))
+                    await asyncio.sleep(bv_server.INPUT_QUIET + .2)
+                    await v.send(t='context', tab=tid, x=10, y=10, request=77)
+                    answer = await until(lambda: next((m for m in v.msgs if m.get('t') == 'context' and m.get('request') == 77), None), 5)
+                    self.assertTrue(answer)
+                    self.assertEqual(answer['url'], 'https://example.com/path')
+            finally:
+                await b.close_tab(tid)
+
+    async def test_context_link_lookup(self):
+        async with Cdp(self.inst["cdp"]) as b:
+            tid = await b.new_tab(data_url("<body style='margin:0'><a href='https://example.com/path'><span>Link</span></a></body>"))
+            try:
+                async with Viewer("t1") as v:
+                    self.assertTrue(await until(lambda: v.active == tid and v.count(v.idx_of(tid)) > 0, 8))
+                    import bv_server
+                    await asyncio.sleep(bv_server.INPUT_QUIET + 0.2)
+                    await v.send(t="context", tab=tid, x=10, y=10, request=1)
+                    answer = await until(lambda: next((m for m in v.msgs if m.get("t") == "context"), None), 5)
+                    self.assertTrue(answer)
+                    self.assertEqual(answer["url"], "https://example.com/path")
             finally:
                 await b.close_tab(tid)
 
@@ -1923,8 +2199,10 @@ class PluginActionTests(unittest.TestCase):
         fake = self.d / "fake-chromium"
         fake.write_text(f'#!/bin/sh\nenv > {out}\nexec {sys.executable} -c "import time; time.sleep(300)" "$@"\n')
         fake.chmod(0o755)
+        old_chromium = os.environ.get("BV_CHROMIUM")
         os.environ["BV_CHROMIUM"] = str(fake)
-        self.addCleanup(os.environ.pop, "BV_CHROMIUM", None)
+        self.addCleanup(lambda: os.environ.__setitem__("BV_CHROMIUM", old_chromium)
+                        if old_chromium is not None else os.environ.pop("BV_CHROMIUM", None))
         old = core.START_TIMEOUT
         core.START_TIMEOUT = 1.0
         self.addCleanup(setattr, core, "START_TIMEOUT", old)
